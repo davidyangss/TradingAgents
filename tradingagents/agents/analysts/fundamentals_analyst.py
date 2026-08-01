@@ -10,16 +10,13 @@ from tradingagents.agents.utils.agent_utils import (
 )
 
 
-def create_fundamentals_analyst(llm):
+def create_fundamentals_analyst(llm, data_toolkit=None):
     def fundamentals_analyst_node(state):
         current_date = state["trade_date"]
         instrument_context = get_instrument_context_from_state(state)
 
-        tools = [
-            get_fundamentals,
-            get_balance_sheet,
-            get_cashflow,
-            get_income_statement,
+        tools = list(data_toolkit.fundamentals_tools) if data_toolkit else [
+            get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement,
         ]
 
         system_message = (

@@ -13,18 +13,6 @@ from langgraph.prebuilt import ToolNode
 # Import the abstract tool methods from agent_utils
 from tradingagents.agents.utils.agent_utils import (
     build_instrument_context,
-    get_balance_sheet,
-    get_cashflow,
-    get_fundamentals,
-    get_global_news,
-    get_income_statement,
-    get_indicators,
-    get_insider_transactions,
-    get_macro_indicators,
-    get_news,
-    get_prediction_markets,
-    get_stock_data,
-    get_verified_market_snapshot,
     resolve_instrument_identity,
 )
 from tradingagents.agents.utils.memory import TradingMemoryLog
@@ -33,6 +21,7 @@ from tradingagents.dataflows.utils import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_llm_client
 from tradingagents.reporting import write_report_tree
+from tradingagents.agents.utils.data_toolkit import DEFAULT_AGENT_DATA_TOOLKIT
 
 from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
 from .conditional_logic import ConditionalLogic
@@ -71,6 +60,8 @@ class TradingAgentsGraph:
         debug=False,
         config: dict[str, Any] = None,
         callbacks: list | None = None,
+        data_toolkit=None,
+        role_llms: dict[str, Any] | None = None,
     ):
         """Initialize the trading agents graph and components.
 
@@ -83,6 +74,8 @@ class TradingAgentsGraph:
         self.debug = debug
         self.config = config or DEFAULT_CONFIG
         self.callbacks = callbacks or []
+        self.data_toolkit = data_toolkit
+        self.role_llms = dict(role_llms or {})
 
         # Update the interface's config
         set_config(self.config)
@@ -98,21 +91,21 @@ class TradingAgentsGraph:
         if self.callbacks:
             llm_kwargs["callbacks"] = self.callbacks
 
-        deep_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["deep_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-        quick_client = create_llm_client(
-            provider=self.config["llm_provider"],
-            model=self.config["quick_think_llm"],
-            base_url=self.config.get("backend_url"),
-            **llm_kwargs,
-        )
-
-        self.deep_thinking_llm = deep_client.get_llm()
-        self.quick_thinking_llm = quick_client.get_llm()
+        # Fully injected role maps do not need to instantiate the legacy
+        # single-provider quick/deep clients. Keep representative fallbacks for
+        # reflection/signal helpers while preserving the old path by default.
+        self.deep_thinking_llm = self.role_llms.get("portfolio_manager")
+        self.quick_thinking_llm = self.role_llms.get("trader")
+        if self.deep_thinking_llm is None:
+            self.deep_thinking_llm = create_llm_client(
+                provider=self.config["llm_provider"], model=self.config["deep_think_llm"],
+                base_url=self.config.get("backend_url"), **llm_kwargs,
+            ).get_llm()
+        if self.quick_thinking_llm is None:
+            self.quick_thinking_llm = create_llm_client(
+                provider=self.config["llm_provider"], model=self.config["quick_think_llm"],
+                base_url=self.config.get("backend_url"), **llm_kwargs,
+            ).get_llm()
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -129,6 +122,8 @@ class TradingAgentsGraph:
             self.deep_thinking_llm,
             self.tool_nodes,
             self.conditional_logic,
+            self.data_toolkit,
+            self.role_llms,
         )
 
         self.propagator = Propagator(
@@ -187,44 +182,12 @@ class TradingAgentsGraph:
 
     def _create_tool_nodes(self) -> dict[str, ToolNode]:
         """Create tool nodes for different data sources using abstract methods."""
+        data_toolkit = getattr(self, "data_toolkit", None) or DEFAULT_AGENT_DATA_TOOLKIT
         return {
-            "market": ToolNode(
-                [
-                    # Core stock data tools
-                    get_stock_data,
-                    # Technical indicators
-                    get_indicators,
-                    # Deterministic verification snapshot (bound to the analyst
-                    # LLM and required by its prompt; must be executable here or
-                    # the call fails and the model reports it "unavailable").
-                    get_verified_market_snapshot,
-                ]
-            ),
-            "social": ToolNode(
-                [
-                    # News tools for social media analysis
-                    get_news,
-                ]
-            ),
-            "news": ToolNode(
-                [
-                    # News and insider information
-                    get_news,
-                    get_global_news,
-                    get_insider_transactions,
-                    get_macro_indicators,
-                    get_prediction_markets,
-                ]
-            ),
-            "fundamentals": ToolNode(
-                [
-                    # Fundamental analysis tools
-                    get_fundamentals,
-                    get_balance_sheet,
-                    get_cashflow,
-                    get_income_statement,
-                ]
-            ),
+            "market": ToolNode(list(data_toolkit.market_tools)),
+            "social": ToolNode([data_toolkit.news_tools[0]]),
+            "news": ToolNode(list(data_toolkit.news_tools)),
+            "fundamentals": ToolNode(list(data_toolkit.fundamentals_tools)),
         }
 
     def _resolve_benchmark(self, ticker: str) -> str:
@@ -259,6 +222,9 @@ class TradingAgentsGraph:
         actual_holding_days)`` or ``(None, None, None)`` if price data is
         unavailable (too recent, delisted, or network error).
         """
+        injected_fetch = getattr(getattr(self, "data_toolkit", None), "fetch_returns", None)
+        if injected_fetch is not None:
+            return injected_fetch(ticker, trade_date, holding_days, benchmark)
         from tradingagents.dataflows.symbol_utils import normalize_symbol
 
         try:
@@ -437,11 +403,14 @@ class TradingAgentsGraph:
             tid = thread_id(company_name, str(trade_date), self._run_signature(asset_type))
             args.setdefault("config", {}).setdefault("configurable", {})["thread_id"] = tid
 
-        if self.debug:
+        should_cancel = self.config.get("should_cancel")
+        if self.debug or callable(should_cancel):
             trace = []
             last_printed = None
             for chunk in self.graph.stream(init_agent_state, **args):
-                if chunk["messages"]:
+                if callable(should_cancel) and should_cancel():
+                    raise RuntimeError("TRADINGAGENTS_RUN_CANCELLED")
+                if self.debug and chunk["messages"]:
                     msg = chunk["messages"][-1]
                     # Nodes after the trader don't append to messages, so the
                     # same trailing message repeats across chunks. Print it only

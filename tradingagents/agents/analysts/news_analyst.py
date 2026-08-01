@@ -10,18 +10,15 @@ from tradingagents.agents.utils.agent_utils import (
 )
 
 
-def create_news_analyst(llm):
+def create_news_analyst(llm, data_toolkit=None):
     def news_analyst_node(state):
         current_date = state["trade_date"]
         asset_type = state.get("asset_type", "stock")
         asset_label = "company" if asset_type == "stock" else "asset"
         instrument_context = get_instrument_context_from_state(state)
 
-        tools = [
-            get_news,
-            get_global_news,
-            get_macro_indicators,
-            get_prediction_markets,
+        tools = list(data_toolkit.news_tools) if data_toolkit else [
+            get_news, get_global_news, get_macro_indicators, get_prediction_markets,
         ]
 
         system_message = (

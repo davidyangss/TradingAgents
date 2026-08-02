@@ -23,7 +23,7 @@ class AgentDataToolkit(Protocol):
     @property
     def fundamentals_tools(self) -> Sequence[Any]: ...
 
-    def prefetch_sentiment(self, ticker: str, start_date: str, end_date: str) -> dict[str, str]: ...
+    def prefetch_sentiment(self, ticker: str, start_date: str, end_date: str) -> dict[str, Any]: ...
 
 
 
@@ -40,9 +40,11 @@ class DefaultAgentDataToolkit:
     def fundamentals_tools(self) -> Sequence[Any]:
         return (get_fundamentals, get_balance_sheet, get_cashflow, get_income_statement)
 
-    def prefetch_sentiment(self, ticker: str, start_date: str, end_date: str) -> dict[str, str]:
+    def prefetch_sentiment(self, ticker: str, start_date: str, end_date: str) -> dict[str, Any]:
         return {
             "news": get_news.func(ticker, start_date, end_date),
+            "news_source": "Yahoo Finance",
+            "news_as_of": end_date,
             "stocktwits": fetch_stocktwits_messages(ticker, limit=30),
             "reddit": fetch_reddit_posts(ticker),
         }

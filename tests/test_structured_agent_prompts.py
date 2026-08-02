@@ -130,6 +130,82 @@ def test_sentiment_prompt_states_constraint(monkeypatch):
 
 
 @pytest.mark.unit
+def test_sentiment_prompt_uses_injected_news_attribution():
+    from tradingagents.agents.schemas import SentimentBand, SentimentReport
+
+    class Toolkit:
+        def prefetch_sentiment(self, ticker, start_date, end_date):
+            return {
+                "news": '[{"title": "company filing"}]',
+                "news_source": "DSA / Anspire",
+                "news_as_of": "2026-08-01 10:00:00",
+                "stocktwits": "<unavailable>",
+                "reddit": "<unavailable>",
+            }
+
+    captured = {}
+    llm = _capturing_llm(captured, SentimentReport(
+        overall_band=SentimentBand.NEUTRAL, overall_score=5,
+        confidence="low", narrative="n",
+    ))
+    sentiment.create_sentiment_analyst(llm, Toolkit())({
+        "company_of_interest": "600519", "trade_date": "2026-07-31",
+        "asset_type": "stock", "messages": [],
+    })
+
+    text = _prompt_text(captured["prompt"])
+    assert "News headlines — DSA / Anspire" in text
+    assert "fetched as of 2026-08-01 10:00:00" in text
+    assert "News headlines — Yahoo Finance" not in text
+
+
+@pytest.mark.unit
+def test_sentiment_prompt_uses_provider_neutral_sections_without_us_platform_rules():
+    from tradingagents.agents.schemas import SentimentBand, SentimentReport
+
+    class Toolkit:
+        def prefetch_sentiment(self, ticker, start_date, end_date):
+            return {
+                "sections": [{
+                    "key": "domestic_investor_community",
+                    "label": "国内投资者社区观点（雪球、知乎、微博）",
+                    "provider": "SearXNG",
+                    "as_of": "2026-08-01 10:00:00",
+                    "guidance": "不得虚构不存在的统计字段",
+                    "records": [{"title": "社区观点", "published_date": None}],
+                }],
+                "news": "legacy-news",
+                "news_source": "DSA",
+                "news_as_of": "2026-08-01 10:00:00",
+                "stocktwits": "legacy-stocktwits",
+                "reddit": "legacy-reddit",
+            }
+
+    captured = {}
+    llm = _capturing_llm(captured, SentimentReport(
+        overall_band=SentimentBand.NEUTRAL, overall_score=5,
+        confidence="low", narrative="n",
+    ))
+    sentiment.create_sentiment_analyst(llm, Toolkit())({
+        "company_of_interest": "600519", "trade_date": "2026-07-31",
+        "asset_type": "stock", "messages": [],
+    })
+
+    text = _prompt_text(captured["prompt"])
+    assert captured["prompt"][0].type == "system"
+    assert "社区观点" not in captured["prompt"][0].content
+    assert captured["prompt"][1].type == "human"
+    assert "社区观点" in captured["prompt"][1].content
+    assert "国内投资者社区观点（雪球、知乎、微博）" in text
+    assert "INJECTED_EVIDENCE_SECTIONS" in text
+    assert "StockTwits messages" not in text
+    assert "Reddit posts" not in text
+    assert "Bullish/Bearish ratio" not in text
+    assert "upvote score and comment count" not in text
+    assert "Analyze only fields that are actually present" in text
+
+
+@pytest.mark.unit
 def test_tool_using_analysts_keep_their_date_guidance():
     # The analysts that really do call tools keep the wording that anchors their
     # tool date ranges (#836) — this fix is scoped to no-tool agents.
